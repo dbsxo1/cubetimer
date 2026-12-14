@@ -1,12 +1,19 @@
 // 오프라인용: 앱 파일을 폰에 저장해두고, 인터넷 없이도 열리게 함.
-// 업데이트할 때는 CACHE 이름의 버전을 올리면 다음 실행 때 새 파일로 바뀜.
-const CACHE = 'cubetimer-v1.1.0';
+// 업데이트할 때는 app.js·pc/app.js의 VERSION과 이 CACHE 이름을 같은 버전으로 올리면 다음 실행 때 새 파일로 바뀜.
+const CACHE = 'cubetimer-v1.9.0';   // = VERSION
 const FILES = [
   './',
   'index.html',
   'styles.css',
   'app.js',
   'scramble-worker.js',
+  'config.js',
+  'sync.js',
+  'profile.js',
+  'social.js',
+  'export.js',
+  'extras.js',
+  'vendor/supabase/supabase.js',
   'vendor/cubejs/cube.js',
   'vendor/cubejs/solve.js',
   'manifest.webmanifest',

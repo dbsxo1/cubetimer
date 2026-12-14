@@ -40,15 +40,17 @@
       <section id="timerZone">
         <div id="inspLabel" class="insp-label"></div>
         <div id="time" class="time">0.00</div>
+        <div id="splitBar" class="split-bar hidden"></div>
         <input id="timeInput" class="time-input hidden" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="12.34">
         <div id="sub" class="sub">스페이스바를 꾹 눌렀다 떼면 시작</div>
       </section>
 
       <footer id="bottom">
         <button class="link" id="statsBtn" type="button">통계</button>
+        <button class="link" id="rankBtn" type="button">순위</button>
+        <button class="link" id="profileBtn" type="button">프로필</button>
         <button class="link" id="settingsBtn" type="button">설정</button>
-        <button class="link" id="exportBtn" type="button">내보내기</button>
-        <button class="link" id="importBtn" type="button">가져오기</button>
+        <button class="link hidden" id="acctBtn" type="button">로그인</button>
         <span class="spacer"></span>
         <span class="keys">Space 시작/정지 · Esc 취소 · Ctrl+1 OK · Ctrl+2 +2 · Ctrl+3 DNF · Ctrl+Z 삭제</span>
       </footer>
@@ -57,8 +59,14 @@
 
   <div id="modalBack" class="modal-back hidden"><div id="modal" class="modal" role="dialog" aria-modal="true"></div></div>
   <div id="toast" class="toast hidden"></div>
-  <input type="file" id="importFile" accept=".json,.txt,application/json,text/plain" hidden>
 
+  <script src="../vendor/supabase/supabase.js"></script>
+  <script src="../config.js"></script>
+  <script src="../sync.js"></script>
+  <script src="../profile.js"></script>
+  <script src="../social.js"></script>
+  <script src="../export.js"></script>
+  <script src="../extras.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

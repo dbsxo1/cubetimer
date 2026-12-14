@@ -1,12 +1,15 @@
 'use strict';
 
-const VERSION = '1.0.5';
+const VERSION = '1.9.0';
 const STORE_KEY = 'cubetimer.v1';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
 // ====================== 저장 ======================
-const DEFAULT_SETTINGS = { insp: false, hideRunning: false, showScr: true, showNet: true, sound: true, haptic: true };
+const DEFAULT_SETTINGS = { insp: false, hideRunning: false, showScr: true, showNet: true, sound: true, haptic: true, splits: false, scrMode: 'wca' };
+// 스크램블 방식: wca 대회 스크램블 · hand6 손스크 + 6수 마무리 · hand 손스크만
+const scrMode = () => state.settings.scrMode || 'wca';
+let handTail = '';   // 손스크 + 6수: 손으로 섞은 뒤 할 마무리
 
 function newSession(name) {
   return { id: 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name, solves: [] };
@@ -24,13 +27,14 @@ function loadState() {
     }
   } catch (e) { /* 깨진 데이터면 새로 시작 */ }
   const first = newSession('세션 1');
-  return { sessions: [first], current: first.id, settings: { ...DEFAULT_SETTINGS }, lastBackup: 0, solvesAtBackup: 0 };
+  return { sessions: [first], current: first.id, settings: { ...DEFAULT_SETTINGS } };
 }
 
 let state = loadState();
 function save() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
-  catch (e) { toast('저장 공간이 부족해요. 기록을 내보내 주세요.'); }
+  catch (e) { toast('저장 공간이 부족해요. 로그인하면 기록이 계정에 저장돼요.'); }
+  if (window.CloudSync) CloudSync.changed();
 }
 const session = () => state.sessions.find((s) => s.id === state.current);
 const totalSolves = () => state.sessions.reduce((n, s) => n + s.solves.length, 0);
@@ -39,7 +43,7 @@ const totalSolves = () => state.sessions.reduce((n, s) => n + s.solves.length, 0
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
 // ====================== 시간 계산 ======================
-// 기록: { t: ms, p: 0 | 2 | -1(DNF), s: 스크램블, d: 날짜(ms) }
+// 기록: { t: ms, p: 0 | 2 | -1(DNF), s: 스크램블, d: 날짜(ms), c?: 코멘트, sp?: 분할 시점 }
 const value = (x) => (x.p === -1 ? Infinity : x.t + (x.p === 2 ? 2000 : 0));
 
 function fmt(ms) {
@@ -110,11 +114,11 @@ function initWorker() {
   }
 }
 
-// 대체용: 같은 면/같은 축 반복을 피한 무작위 25수
-function randomMoveScramble() {
+// 대체용: 같은 면/같은 축 반복을 피한 무작위 n수 (기본 25)
+function randomMoveScramble(n = 25) {
   const faces = ['U', 'D', 'L', 'R', 'F', 'B'], axis = { U: 0, D: 0, L: 1, R: 1, F: 2, B: 2 }, suf = ['', "'", '2'];
   const out = []; let last = null, prev = null;
-  while (out.length < 25) {
+  while (out.length < n) {
     const f = faces[(Math.random() * 6) | 0];
     if (f === last) continue;
     if (prev && axis[f] === axis[last] && axis[f] === axis[prev]) continue;
@@ -124,6 +128,7 @@ function randomMoveScramble() {
 }
 
 function takeScramble() {
+  handTail = randomMoveScramble(6);
   if (scrambleQueue.length) {
     currentScramble = scrambleQueue.shift();
     saveStash();
@@ -182,7 +187,16 @@ function netSVG(scramble) {
 
 function renderScramble() {
   const box = $('#scrambleBox'), txt = $('#scrambleText'), net = $('#scrambleNet');
-  box.classList.toggle('hidden', !state.settings.showScr);
+  const mode = scrMode();
+  box.classList.toggle('hidden', mode === 'wca' && !state.settings.showScr);
+  box.classList.toggle('hand', mode === 'hand');
+  box.classList.toggle('hand6', mode === 'hand6');
+  if (mode !== 'wca') {                           // 손스크: 앱 스크램블 대신 직접 손으로 섞기
+    txt.classList.remove('loading'); net.innerHTML = ''; net.classList.add('hidden');
+    if (mode === 'hand') txt.textContent = '손스크 · 손으로 섞어 주세요';
+    else txt.innerHTML = `<small class="hand-lbl">손으로 섞은 뒤</small>${handTail}`;
+    return;
+  }
   if (!currentScramble) {
     txt.textContent = 'Generating scramble…'; txt.classList.add('loading'); net.innerHTML = '';
   } else {
@@ -221,6 +235,7 @@ let phase = 'idle';
 let holdTimer = null, startAt = 0, raf = 0;
 let inspStart = 0, inspTimer = null, inspAlerts = {};
 let lastSolveIndex = -1;
+let splitMarks = [];   // 분할 타이머: 단계가 끝난 시점들
 const HOLD_MS = 300;
 
 const timeEl = $('#timeDisplay'), hintEl = $('#hint'), inspEl = $('#inspLabel');
@@ -262,7 +277,9 @@ function startSolve() {
   $('#penaltyBar').classList.add('hidden');
   inspEl.textContent = '';
   setTimeClass();
-  hintEl.textContent = ''; hintEl.className = 'hint';
+  splitMarks = [];
+  hintEl.textContent = state.settings.splits ? splitHint() : ''; hintEl.className = 'hint';
+  renderSplitBar();
   if (state.settings.hideRunning) {
     timeEl.innerHTML = '<span class="solving-dots" aria-label="솔빙 중"><i></i><i></i><i></i></span>';
     return;
@@ -274,6 +291,37 @@ function startSolve() {
   loop();
 }
 
+// 분할 타이머가 켜져 있으면 단계마다 탭 → 마지막(PLL) 탭에서 정지
+const splitHint = () => {
+  const P = CubeExtras.PHASES, done = splitMarks.map((m, i) => `${P[i]} ${fmt(m - (splitMarks[i - 1] || 0))}`).join(' · ');
+  return (done ? done + ' · ' : '') + `${P[splitMarks.length]} 끝나면 탭`;
+};
+const splitBarEl = $('#splitBar');
+function renderSplitBar(total) {
+  const on = state.settings.splits && (phase === 'running' || total != null);
+  splitBarEl.classList.toggle('hidden', !on);
+  if (on) splitBarEl.innerHTML = CubeExtras.splitBar(splitMarks, fmt, { hide: state.settings.hideRunning && total == null, total });
+}
+// 분할 타이머: 한 번 탭이 두 번으로 잡히는 것(0.03초 간격 등)을 막으려고, 직전 탭(또는 시작) 뒤 0.15초 안의 탭은 무시
+const TAP_GAP = 150;
+let lastTapAt = 0;
+function tapRunning() {
+  if (state.settings.splits) {
+    const now = performance.now();
+    if (now - Math.max(lastTapAt, startAt) < TAP_GAP) return;
+    lastTapAt = now;
+  }
+  if (state.settings.splits && splitMarks.length < CubeExtras.PHASES.length - 1) {
+    splitMarks.push(Math.round(performance.now() - startAt));
+    hintEl.textContent = splitHint();
+    renderSplitBar();
+    CubeExtras.flash(splitMarks.length - 1);
+    haptic(); beep(1320, 0.05, 0.1);   // 눌린 걸 확실히 알 수 있게 (아이폰은 진동 대신 haptic())
+    return;
+  }
+  stopSolve();
+}
+
 function stopSolve() {
   const t = Math.round(performance.now() - startAt);
   cancelAnimationFrame(raf);
@@ -283,20 +331,22 @@ function stopSolve() {
   haptic();
 
   const ses = session();
-  const prevBest = bestSingle(ses.solves);
-  const prevBestAo5 = bestAvg(ses.solves, 5);
-  const solve = { t, p: startSolve.penalty || 0, s: state.settings.showScr ? currentScramble : '', d: Date.now() };
+  const mode = scrMode();
+  const solve = { t, p: startSolve.penalty || 0, s: mode === 'hand6' ? handTail : mode === 'wca' && state.settings.showScr ? currentScramble : '', d: Date.now() };
+  if (mode !== 'wca') solve.h = 1;
+  if (state.settings.splits && splitMarks.length === CubeExtras.PHASES.length - 1) { solve.sp = splitMarks.slice(); renderSplitBar(t); CubeExtras.flash(3); }
+  else renderSplitBar();
+  splitMarks = [];
   ses.solves.push(solve);
   lastSolveIndex = ses.solves.length - 1;
   save();
 
   timeEl.textContent = fmtSolve(solve);
-  const v = value(solve);
-  const newAo5 = currentAvg(ses.solves, 5);
-  if (prevBest != null && v < prevBest) {
-    setTimeClass('pb'); hintEl.textContent = '🎉 single PB!'; hintEl.className = 'hint pb'; chime();
-  } else if (prevBestAo5 != null && newAo5 != null && newAo5 < prevBestAo5) {
-    setTimeClass(); hintEl.textContent = '🎉 ao5 PB!'; hintEl.className = 'hint pb'; chime();
+  const pbs = CubeExtras.newPBs(ses.solves);
+  if (pbs.length) {
+    setTimeClass(pbs[0].kind === 'single' ? 'pb' : ''); hintEl.textContent = CubeExtras.pbText(pbs); hintEl.className = 'hint pb'; chime();
+    if (state.settings.haptic && navigator.vibrate) navigator.vibrate([20, 60, 20, 60, 40]);
+    CubeExtras.celebrate(pbs, fmt);
   } else {
     setTimeClass(); hintEl.textContent = '꾹 눌렀다 떼면 시작'; hintEl.className = 'hint';
   }
@@ -334,11 +384,12 @@ function setPenalty(index, pen) {
 // 누르기 / 떼기
 function press() {
   unlockAudio();
-  if (phase === 'running') { stopSolve(); return; }
+  if (phase === 'running') { tapRunning(); return; }
   if (phase === 'idle' && state.settings.insp) { phase = 'idle-armed'; return; } // 떼면 관찰 시작
   if (phase === 'idle' || phase === 'inspecting') {
     phase = phase === 'inspecting' ? 'hold-insp' : 'hold';
     setTimeClass('holding');
+    splitBarEl.classList.add('hidden');
     holdTimer = setTimeout(() => {
       phase = phase === 'hold-insp' ? 'ready-insp' : 'ready';
       setTimeClass('ready');
@@ -362,7 +413,7 @@ zone.addEventListener('pointerdown', (e) => {
 });
 zone.addEventListener('pointerup', (e) => { if (!e.target.closest('button')) release(); });
 zone.addEventListener('pointercancel', () => { if (phase === 'hold' || phase === 'ready') { clearTimeout(holdTimer); phase = 'idle'; setTimeClass(); } });
-$('#stopLayer').addEventListener('pointerdown', (e) => { e.preventDefault(); if (phase === 'running') stopSolve(); });
+$('#stopLayer').addEventListener('pointerdown', (e) => { e.preventDefault(); if (phase === 'running') tapRunning(); });
 
 // 관찰 중에는 화면 어디를 눌러도 시작 준비가 되도록
 document.addEventListener('pointerdown', (e) => {
@@ -377,7 +428,7 @@ let spaceDown = false;
 document.addEventListener('keydown', (e) => {
   if (e.code !== 'Space' || !$('#screen-timer').classList.contains('on') || isSheetOpen()) return;
   e.preventDefault();
-  if (phase === 'running') { stopSolve(); return; }
+  if (phase === 'running') { if (!e.repeat) tapRunning(); return; }
   if (!spaceDown) { spaceDown = true; press(); }
 });
 document.addEventListener('keyup', (e) => {
@@ -401,10 +452,33 @@ function renderStats() {
   $('#qAo12').textContent = fmt(currentAvg(solves, 12));
   $('#qBest').textContent = fmt(bestSingle(solves));
   $('#qCount').textContent = solves.length;
-  renderBackupBanner();
+  const pr = CubeExtras.practice(state.sessions), sb = $('#streakBadge');
+  sb.textContent = '🔥 ' + pr.cur; sb.classList.toggle('hidden', pr.cur < 2);
   if ($('#screen-list').classList.contains('on')) renderList();
   if ($('#screen-stats').classList.contains('on')) renderStatsScreen();
+  if ($('#screen-profile').classList.contains('on')) renderProfile();
 }
+
+// ====================== 프로필 ======================
+function renderProfile() {
+  const p = CubeProfile.compute(state.sessions);
+  $('#pfMainLabel').textContent = p.main.label;
+  $('#pfMain').textContent = fmt(p.main.value);
+  $('#pfMainNote').textContent = p.main.note || (p.ao100pb != null ? `최고 ao100 ${fmt(p.ao100pb)}` : '');
+  $('#pfBar').style.width = Math.min(100, Math.round(p.main.progress * 100)) + '%';
+  const items = [
+    ['총 솔브', `${p.total}회${p.dnf ? ` · DNF ${p.dnf}` : ''}`],
+    ['전체 평균', fmt(p.mean)],
+    ['single PB', fmt(p.single), 'mint'],
+    ['ao5 PB', fmt(p.ao5pb), 'mint'],
+    ['ao12 PB', fmt(p.ao12pb), 'mint'],
+    ['ao100 PB', p.ao100pb == null ? '100회부터' : fmt(p.ao100pb), p.ao100pb == null ? '' : 'mint'],
+  ];
+  $('#pfGrid').innerHTML = items.map(([k, v, c]) => `<div><span>${k}</span><b class="${c || ''}">${v}</b></div>`).join('')
+    + (p.since ? `<div style="grid-column: 1 / -1"><span>첫 기록</span><b style="font-size:15px">${new Date(p.since).toLocaleDateString('ko-KR')}</b></div>` : '');
+  Social.render();
+}
+
 
 function renderList() {
   const ses = session(), solves = ses.solves;
@@ -418,7 +492,7 @@ function renderList() {
     const d = new Date(x.d);
     const date = `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
     const isBest = value(x) === best && best != null;
-    rows.push(`<button class="solve-row" data-i="${i}"><span class="idx">${i + 1}</span><span class="t${isBest ? ' mint' : ''}">${fmtSolve(x)}</span><span class="d">${date}</span></button>`);
+    rows.push(`<button class="solve-row" data-i="${i}"><span class="idx">${i + 1}</span><span class="t${isBest ? ' mint' : ''}">${fmtSolve(x)}</span>${x.c ? `<span class="cm">${escapeHTML(x.c)}</span>` : ''}${x.sp ? '<span class="sp">⫶</span>' : ''}<span class="d">${date}</span></button>`);
   }
   el.innerHTML = rows.join('');
 }
@@ -426,6 +500,7 @@ $('#solveList').addEventListener('click', (e) => {
   const r = e.target.closest('.solve-row'); if (r) openSolveSheet(Number(r.dataset.i));
 });
 
+CubeExtras.bindCalendar($('#calCard'));
 function renderStatsScreen() {
   const ses = session(), solves = ses.solves;
   $('#statsSub').textContent = ses.name;
@@ -442,6 +517,9 @@ function renderStatsScreen() {
     ['횟수', `${solves.length}회${solves.length - finite.length ? ` · DNF ${solves.length - finite.length}` : ''}`],
   ];
   $('#statGrid').innerHTML = items.map(([k, v, c]) => `<div><span>${k}</span><b class="${c || ''}">${v}</b></div>`).join('');
+  $('#calCard').innerHTML = CubeExtras.calendarHTML(state.sessions);
+  const ps = CubeExtras.phaseStatsHTML(solves, fmt) + CubeExtras.analysisHTML(solves);
+  $('#phaseCard').innerHTML = ps; $('#phaseCard').classList.toggle('hidden', !ps);
 
   // 그래프: 최근 100개
   const recent = solves.slice(-100);
@@ -467,16 +545,6 @@ function renderStatsScreen() {
     (ao5pts.length > 1 ? `<polyline points="${ao5pts.join(' ')}" fill="none" stroke="#d1d1d6" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke" opacity=".8"/>` : '');
 }
 
-function renderBackupBanner() {
-  const total = totalSolves();
-  const since = total - (state.solvesAtBackup || 0);
-  const days = state.lastBackup ? (Date.now() - state.lastBackup) / 86400000 : Infinity;
-  const show = total > 0 && (since >= 100 || (state.lastBackup ? days >= 14 && since > 0 : total >= 50));
-  $('#backupBanner').classList.toggle('hidden', !show);
-  $('#backupInfo').textContent = state.lastBackup
-    ? `마지막 백업: ${new Date(state.lastBackup).toLocaleDateString('ko-KR')} (이후 ${Math.max(since, 0)}회 추가)`
-    : '마지막 백업: 없음';
-}
 
 // ====================== 탭 ======================
 function showScreen(name) {
@@ -485,6 +553,8 @@ function showScreen(name) {
   $$('.screen').forEach((s) => s.classList.toggle('on', s.id === 'screen-' + name));
   if (name === 'list') renderList();
   if (name === 'stats') renderStatsScreen();
+  if (name === 'profile') { renderProfile(); Social.refresh(); }
+  if (name === 'rank') Social.refreshRank();
 }
 $$('.tab').forEach((t) => t.addEventListener('click', () => showScreen(t.dataset.screen)));
 
@@ -492,7 +562,7 @@ $$('.tab').forEach((t) => t.addEventListener('click', () => showScreen(t.dataset
 const backdrop = $('#sheetBackdrop'), sheet = $('#sheet');
 const isSheetOpen = () => !backdrop.classList.contains('hidden');
 function openSheet(html) { sheet.innerHTML = '<div class="grab"></div>' + html; backdrop.classList.remove('hidden'); }
-function closeSheet() { backdrop.classList.add('hidden'); sheet.innerHTML = ''; }
+function closeSheet() { const cm = $('#solveComment'); if (cm) cm.blur(); backdrop.classList.add('hidden'); sheet.innerHTML = ''; }
 backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeSheet(); });
 
 function openSolveSheet(i) {
@@ -501,20 +571,34 @@ function openSolveSheet(i) {
   openSheet(`
     <div class="big">${fmtSolve(x)}</div>
     <div class="sub">#${i + 1} · ${d.toLocaleString('ko-KR')}</div>
-    ${x.s ? `<div class="scr">${x.s}</div><svg class="net" viewBox="0 0 120 90">${netSVG(x.s)}</svg>` : '<div class="sub">스크램블 없음</div>'}
+    ${CubeExtras.phaseLine(x, fmt)}
+    ${CubeExtras.solveAnalysisHTML(session().solves, x)}
+    <textarea class="comment" id="solveComment" rows="2" maxlength="200" placeholder="코멘트 (예: J펌 나이스)">${escapeHTML(x.c || '')}</textarea>
+    ${x.h ? `<div class="sub">손스크${x.s ? ` + ${escapeHTML(x.s)}` : ''}</div>` : x.s ? `<div class="scr">${x.s}</div><svg class="net" viewBox="0 0 120 90">${netSVG(x.s)}</svg>` : '<div class="sub">스크램블 없음</div>'}
     <div class="btns">
       <button data-pen="0" class="${x.p === 0 ? 'on' : ''}">OK</button>
       <button data-pen="2" class="${x.p === 2 ? 'on' : ''}">+2</button>
       <button data-pen="-1" class="${x.p === -1 ? 'on' : ''}">DNF</button>
     </div>
     <div class="btns">
-      ${x.s ? '<button data-act="copy">스크램블 복사</button>' : ''}
+      ${x.s && !x.h ? '<button data-act="copy">스크램블 복사</button>' : ''}
+      ${Social.showcaseAvailable() ? `<button data-act="show">${Social.isShowcased(x) ? '하이라이트에서 내리기' : '하이라이트에 올리기'}</button>` : ''}
       <button data-act="del" class="danger">삭제</button>
     </div>`);
+  const cm = $('#solveComment');
+  const saveComment = () => {
+    const v = cm.value.trim();
+    if (v === (x.c || '')) return;
+    if (v) x.c = v; else delete x.c;
+    save(); renderList();
+  };
+  cm.addEventListener('change', saveComment);
+  cm.addEventListener('blur', saveComment);
   sheet.onclick = (e) => {
     const b = e.target.closest('button'); if (!b) return;
-    if (b.dataset.pen != null) { setPenalty(i, b.dataset.pen); openSolveSheet(i); renderList(); }
+    if (b.dataset.pen != null) { saveComment(); setPenalty(i, b.dataset.pen); openSolveSheet(i); renderList(); }
     if (b.dataset.act === 'copy') { navigator.clipboard?.writeText(x.s).then(() => toast('복사됨')).catch(() => {}); }
+    if (b.dataset.act === 'show') { saveComment(); b.disabled = true; Social.toggleShowcase(x).then(() => { if (isSheetOpen() && sheet.querySelector('#solveComment')) openSolveSheet(i); }); }
     if (b.dataset.act === 'del' && confirm('이 기록을 삭제할까요?')) { setPenalty(i, 'del'); closeSheet(); renderList(); }
   };
 }
@@ -553,15 +637,18 @@ function openSessionSheet() {
 }
 $('#sessionBtn').addEventListener('click', openSessionSheet);
 $('#manageSessions').addEventListener('click', openSessionSheet);
+$('#exportTxt').addEventListener('click', () => { if (!session().solves.length) return toast('기록이 없어요'); CubeExport.download(session()); });
 
 function escapeHTML(s) { return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 
 // ====================== 설정 ======================
 function renderSettings() {
   $$('[data-setting]').forEach((el) => { el.checked = !!state.settings[el.dataset.setting]; });
-  $('#netRow').classList.toggle('disabled', !state.settings.showScr);
+  $('#netRow').classList.toggle('disabled', !state.settings.showScr || scrMode() !== 'wca');
+  $('#scrMode').value = scrMode();
   $('#version').textContent = VERSION;
 }
+$('#scrMode').addEventListener('change', (e) => { state.settings.scrMode = e.target.value; save(); renderSettings(); renderScramble(); });
 $$('[data-setting]').forEach((el) => el.addEventListener('change', () => {
   state.settings[el.dataset.setting] = el.checked;
   save(); renderSettings(); renderScramble();
@@ -574,93 +661,29 @@ $('#clearSession').addEventListener('click', () => {
   ses.solves = []; lastSolveIndex = -1; save(); renderStats(); toast('삭제됨');
 });
 
-// ====================== 백업 ======================
-async function exportBackup() {
-  const data = { app: 'cubetimer', version: 1, exportedAt: new Date().toISOString(), sessions: state.sessions, current: state.current, settings: state.settings };
-  const json = JSON.stringify(data);
-  const d = new Date();
-  const name = `cubetimer-backup-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.json`;
-  const file = new File([json], name, { type: 'application/json' });
-  let done = false;
-  try {
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      await navigator.share({ files: [file], title: 'cubetimer 백업' });
-      done = true;
-    }
-  } catch (e) {
-    if (e && e.name === 'AbortError') return; // 사용자가 취소
-  }
-  if (!done) {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(file); a.download = name; document.body.appendChild(a); a.click();
-    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-  }
-  state.lastBackup = Date.now(); state.solvesAtBackup = totalSolves(); save();
-  renderBackupBanner(); toast('백업 완료');
+// ====================== 계정 (로그인 · 클라우드 동기화) ======================
+function renderAccount() {
+  const i = CloudSync.info();
+  $('#accountBlock').classList.toggle('hidden', !i.available);
+  const out = i.status === 'out';
+  $('#loginBtn').classList.toggle('hidden', !out);
+  ['#accountRow', '#syncNowBtn', '#logoutBtn'].forEach((s) => $(s).classList.toggle('hidden', out));
+  $('#pwBtn').classList.toggle('hidden', out || !i.loginId);
+  $('#accountEmail').textContent = i.label || '로그인됨';
+  $('#syncState').textContent = { syncing: '동기화 중…', ok: '☁︎ 동기화됨', error: '⚠︎ 동기화 실패' }[i.status] || '';
+  $('#accountFoot').textContent = i.status === 'error'
+    ? `동기화에 실패했어요. 인터넷을 확인하고 "지금 동기화"를 눌러 보세요. (${i.error})`
+    : out ? '로그인하면 기록과 PB가 계정에 저장돼서 폰을 바꾸거나 PC에서도 이어서 쓸 수 있어요.'
+      : '기록은 이 계정에 자동으로 저장돼요. 다른 기기에서 같은 계정으로 로그인하면 기록이 합쳐져요.';
 }
-$('#exportBtn').addEventListener('click', exportBackup);
-$('#backupBanner').addEventListener('click', exportBackup);
-
-$('#importBtn').addEventListener('click', () => $('#importFile').click());
-$('#importFile').addEventListener('change', async (e) => {
-  const f = e.target.files[0]; e.target.value = '';
-  if (!f) return;
-  try {
-    const data = JSON.parse(await f.text());
-    const incoming = parseBackup(data);
-    if (!incoming.length) { toast('가져올 기록이 없어요'); return; }
-    const count = incoming.reduce((n, s) => n + s.solves.length, 0);
-    if (!confirm(`세션 ${incoming.length}개, 기록 ${count}개를 가져올까요?\n같은 이름 세션에 합치고, 중복 기록은 건너뛰어요.`)) return;
-    let added = 0;
-    for (const inc of incoming) {
-      let target = state.sessions.find((s) => s.name === inc.name);
-      if (!target) { target = newSession(inc.name); state.sessions.push(target); }
-      const seen = new Set(target.solves.map((x) => x.d + ':' + x.t));
-      for (const x of inc.solves) if (!seen.has(x.d + ':' + x.t)) { target.solves.push(x); added++; }
-      target.solves.sort((a, b) => a.d - b.d);
-    }
-    save(); renderStats(); toast(`${added}개 가져옴`);
-  } catch (err) {
-    toast('파일을 읽지 못했어요');
-  }
+CloudSync.onStatus(renderAccount);
+$('#loginBtn').addEventListener('click', () => Social.openLogin());
+$('#pwBtn').addEventListener('click', () => Social.openPassword());
+$('#syncNowBtn').addEventListener('click', () => { CloudSync.sync(); toast('동기화 중…'); });
+$('#logoutBtn').addEventListener('click', async () => {
+  if (!confirm('로그아웃할까요? 이 기기의 기록은 그대로 남아요.')) return;
+  await CloudSync.signOut(); toast('로그아웃됨');
 });
-
-// cubetimer 형식 또는 csTimer 형식
-function parseBackup(data) {
-  if (data && data.app === 'cubetimer' && Array.isArray(data.sessions)) {
-    return data.sessions.map((s) => ({
-      name: String(s.name || '가져온 세션'),
-      solves: (s.solves || []).filter((x) => typeof x.t === 'number').map((x) => ({ t: x.t, p: x.p === 2 || x.p === -1 ? x.p : 0, s: String(x.s || ''), d: Number(x.d) || Date.now() })),
-    }));
-  }
-  // csTimer: { session1: [[[pen, ms], scramble, comment, unixSec], ...], properties: { sessionData: "{...}" } }
-  if (data && typeof data === 'object' && Object.keys(data).some((k) => /^session\d+$/.test(k))) {
-    let names = {};
-    try {
-      const sd = data.properties && data.properties.sessionData;
-      const parsed = typeof sd === 'string' ? JSON.parse(sd) : sd;
-      for (const k in parsed || {}) names[k] = parsed[k] && parsed[k].name;
-    } catch (e) { /* 이름 없으면 기본 이름 */ }
-    const out = [];
-    for (const k of Object.keys(data)) {
-      const m = k.match(/^session(\d+)$/); if (!m) continue;
-      let list = data[k];
-      if (typeof list === 'string') { try { list = JSON.parse(list); } catch (e) { continue; } }
-      if (!Array.isArray(list) || !list.length) continue;
-      out.push({
-        name: `csTimer ${names[m[1]] != null ? names[m[1]] : m[1]}`,
-        solves: list.filter((x) => Array.isArray(x) && Array.isArray(x[0])).map((x) => ({
-          t: Number(x[0][1]) || 0,
-          p: x[0][0] === -1 ? -1 : x[0][0] === 2000 ? 2 : 0,
-          s: String(x[1] || ''),
-          d: (Number(x[3]) || 0) * 1000 || Date.now(),
-        })),
-      });
-    }
-    return out;
-  }
-  return [];
-}
 
 // ====================== 기타 ======================
 let toastTimer = null;
@@ -694,5 +717,23 @@ addEventListener('orientationchange', () => setTimeout(fixAppHeight, 300));
 // 시작
 renderSettings();
 renderStats();
+renderAccount();
 initWorker();
 takeScramble();
+Social.init({
+  fmt, toast, getSessions: () => state.sessions,
+  open: (html) => { openSheet(html); return sheet; }, close: closeSheet,
+  canInterrupt: () => phase === 'idle' && !isSheetOpen(),
+});
+Social.mount($('#socTop'), $('#socBottom'));
+Social.mountRank($('#socRank'));
+CloudSync.start({
+  get: () => ({ sessions: state.sessions, current: state.current }),
+  apply: (d) => {
+    if (phase !== 'idle' || isSheetOpen()) return false; // 타이머/시트 사용 중이면 잠시 뒤에
+    state.sessions = d.sessions; state.current = d.current;
+    if (!state.sessions.length) { const s = newSession('세션 1'); state.sessions = [s]; state.current = s.id; }
+    lastSolveIndex = -1; save(); renderStats();
+    return true;
+  },
+});
